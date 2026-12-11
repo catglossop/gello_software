@@ -138,8 +138,14 @@ class MujocoRobotServer:
         host: str = "127.0.0.1",
         port: int = 5556,
         print_joints: bool = False,
+        gripper: bool = False,
     ):
         self._has_gripper = gripper_xml_path is not None
+        # The model's last actuator is a normalized gripper: the leader sends it
+        # as [0, 1] (0=closed, 1=open) and it must be rescaled into the actuator's
+        # ctrlrange. Use for arms whose gripper is built into the model xml
+        # (no separately-attached gripper_xml_path), e.g. YAM.
+        self._rescale_gripper = gripper
         arena = build_scene(xml_path, gripper_xml_path)
 
         assets: Dict[str, str] = {}
@@ -180,6 +186,16 @@ class MujocoRobotServer:
         if self._has_gripper:
             _joint_state = joint_state.copy()
             _joint_state[-1] = _joint_state[-1] * 255
+            self._joint_cmd = _joint_state
+        elif self._rescale_gripper:
+            _joint_state = joint_state.copy()
+            # Rescale normalized gripper command [0, 1] into the gripper
+            # actuator's ctrlrange so it spans full travel (0 -> closed,
+            # 1 -> open). Without this, [0, 1] gets clamped to the ctrlrange
+            # and the gripper only moves in a tiny sliver near fully-closed.
+            lo, hi = self._model.actuator_ctrlrange[-1]
+            g = float(np.clip(_joint_state[-1], 0.0, 1.0))
+            _joint_state[-1] = lo + g * (hi - lo)
             self._joint_cmd = _joint_state
         else:
             self._joint_cmd = joint_state.copy()
@@ -250,7 +266,17 @@ class MujocoRobotServer:
                     time.sleep(time_until_next_step)
 
     def stop(self) -> None:
-        self._zmq_server_thread.join()
+        # Guard against partial construction (e.g. ZMQ bind failed in __init__)
+        # or serve() never having been called, so teardown never raises.
+        thread = getattr(self, "_zmq_server_thread", None)
+        if thread is None:
+            return
+        thread.terminate()
+        if thread.ident is not None:  # was actually started
+            thread.join()
 
     def __del__(self) -> None:
-        self.stop()
+        try:
+            self.stop()
+        except Exception:
+            pass

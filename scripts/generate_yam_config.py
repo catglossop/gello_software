@@ -43,6 +43,12 @@ class Args:
     channel: str = "can_left"
     """CAN channel for YAM robot communication."""
 
+    baudrate: int = 1000000
+    """Dynamixel bus baudrate. YAM GELLOs ship at 1 Mbps (not the Dynamixel 57600 default)."""
+
+    base_joint_id: int = 0
+    """ID of the first Dynamixel servo. YAM GELLOs are 0-indexed, so motors are IDs 0..N."""
+
     def __post_init__(self):
         assert len(self.joint_signs) == len(self.start_joints)
         for idx, j in enumerate(self.joint_signs):
@@ -88,8 +94,8 @@ def get_joint_offsets(
     args: Args, port: str
 ) -> Tuple[list, Optional[Tuple[float, float]]]:
     """Get joint offsets using the same logic as gello_get_offset.py."""
-    joint_ids = list(range(1, args.num_joints + 1))
-    driver = DynamixelDriver(joint_ids, port=port, baudrate=57600)
+    joint_ids = list(range(args.base_joint_id, args.base_joint_id + args.num_joints))
+    driver = DynamixelDriver(joint_ids, port=port, baudrate=args.baudrate)
 
     def get_error(offset: float, index: int, joint_state: np.ndarray) -> float:
         joint_sign_i = args.joint_signs[index]
@@ -116,9 +122,29 @@ def get_joint_offsets(
 
     gripper_config = None
     if args.gripper:
-        gripper_current = np.rad2deg(driver.get_joints()[-1])
-        gripper_open = gripper_current
-        gripper_close = gripper_current - 59.5
+
+        def read_gripper_deg() -> float:
+            # Average a few samples for a stable reading of the gripper servo.
+            samples = [driver.get_joints()[-1] for _ in range(10)]
+            return float(np.rad2deg(np.mean(samples)))
+
+        print()
+        print("GRIPPER CALIBRATION:")
+        input("  1. Open the gripper fully, then press Enter...")
+        gripper_open = read_gripper_deg()
+        print(f"     Recorded open position:  {gripper_open:.1f}°")
+
+        input("  2. Close the gripper fully, then press Enter...")
+        gripper_close = read_gripper_deg()
+        print(f"     Recorded close position: {gripper_close:.1f}°")
+
+        if abs(gripper_open - gripper_close) < 1.0:
+            print(
+                "     WARNING: open and close readings are nearly identical "
+                f"({gripper_open:.1f}° vs {gripper_close:.1f}°). "
+                "Did the gripper actually move? Re-run if this looks wrong."
+            )
+
         gripper_config = (gripper_open, gripper_close)
 
     return best_offsets, gripper_config
@@ -133,6 +159,7 @@ def flow_style_representer(dumper, data):
 
 
 def update_config_with_offsets(
+    args: Args,
     template_config: dict,
     port: str,
     joint_offsets: list,
@@ -164,6 +191,19 @@ def update_config_with_offsets(
     # Update basic config
     config["agent"]["port"] = port
 
+    # Point the follower robot at the requested CAN channel (hardware config only;
+    # the sim robot has no channel).
+    if "channel" in config.get("robot", {}):
+        config["robot"]["channel"] = args.channel
+
+    # Motor IDs are derived from the detected hardware, not the template, so the
+    # config matches this GELLO's actual servo IDs (YAM GELLOs are 0-indexed).
+    arm_joint_ids = list(
+        range(args.base_joint_id, args.base_joint_id + args.num_robot_joints)
+    )
+    dynamixel_config["joint_ids"] = to_flow_list(arm_joint_ids, preserve_ints=True)
+    dynamixel_config["baudrate"] = args.baudrate
+
     # Update offsets and convert to flow style
     dynamixel_config["joint_offsets"] = to_flow_list(
         [round(offset, 5) for offset in joint_offsets]
@@ -171,7 +211,8 @@ def update_config_with_offsets(
 
     # Update gripper config if present
     if gripper_config and "gripper_config" in dynamixel_config:
-        gripper_vals = [7, gripper_config[1], gripper_config[0]]
+        gripper_joint_id = args.base_joint_id + args.num_robot_joints
+        gripper_vals = [gripper_joint_id, gripper_config[1], gripper_config[0]]
         dynamixel_config["gripper_config"] = to_flow_list(
             gripper_vals, preserve_ints=True
         )
@@ -253,10 +294,10 @@ def main(args: Args) -> None:
 
         # Update configs with detected offsets
         hardware_config = update_config_with_offsets(
-            hardware_template, port, joint_offsets, gripper_config
+            args, hardware_template, port, joint_offsets, gripper_config
         )
         sim_config = update_config_with_offsets(
-            sim_template, port, joint_offsets, gripper_config
+            args, sim_template, port, joint_offsets, gripper_config
         )
 
     except FileNotFoundError as e:

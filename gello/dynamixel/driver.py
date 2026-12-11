@@ -25,6 +25,9 @@ ADDR_PRESENT_POSITION = 132
 LEN_PRESENT_POSITION = 4
 TORQUE_ENABLE = 1
 TORQUE_DISABLE = 0
+# Bit 7 of the Protocol 2.0 status-packet error byte: hardware-error alert flag.
+# It is advisory (the instruction still executed); the low 7 bits carry real errors.
+HW_ERROR_ALERT_BIT = 0x80
 # Additional control table addresses and lengths for current mode and velocities
 ADDR_GOAL_CURRENT = 102
 LEN_GOAL_CURRENT = 2
@@ -399,14 +402,33 @@ class DynamixelDriver(DynamixelDriverProtocol):
         torque_value = TORQUE_ENABLE if enable else TORQUE_DISABLE
         with self._lock:
             for dxl_id in self._ids:
-                dxl_comm_result, dxl_error = self._packetHandler.write1ByteTxRx(
-                    self._portHandler, dxl_id, ADDR_TORQUE_ENABLE, torque_value
-                )
-                if dxl_comm_result != COMM_SUCCESS or dxl_error != 0:
-                    print(dxl_comm_result)
-                    print(dxl_error)
+                # Retry transient comm failures (e.g. COMM_RX_TIMEOUT) — the bus
+                # can be flaky, and a single timed-out read-back shouldn't abort
+                # startup. Only give up after several attempts.
+                dxl_comm_result = dxl_error = None
+                for _attempt in range(5):
+                    dxl_comm_result, dxl_error = self._packetHandler.write1ByteTxRx(
+                        self._portHandler, dxl_id, ADDR_TORQUE_ENABLE, torque_value
+                    )
+                    # Bit 7 (0x80) of the Protocol 2.0 error byte is the "hardware
+                    # alert" flag (e.g. input-voltage / overload warning). The write
+                    # itself still succeeded; only the low 7 bits indicate a real
+                    # instruction failure. Tolerate the alert bit so a servo that is
+                    # merely flagging a hardware warning doesn't abort startup.
+                    instruction_error = dxl_error & ~HW_ERROR_ALERT_BIT
+                    if dxl_comm_result == COMM_SUCCESS and instruction_error == 0:
+                        break
+                    time.sleep(0.01)
+                else:
                     raise RuntimeError(
-                        f"Failed to set torque mode for Dynamixel with ID {dxl_id}"
+                        f"Failed to set torque mode for Dynamixel with ID {dxl_id} "
+                        f"(comm={dxl_comm_result}, error=0x{dxl_error:02x})"
+                    )
+                if dxl_error & HW_ERROR_ALERT_BIT:
+                    print(
+                        f"Warning: Dynamixel ID {dxl_id} reports a hardware alert "
+                        f"(error byte 0x{dxl_error:02x}) — check voltage/temperature; "
+                        "continuing."
                     )
 
         self._torque_enabled = enable

@@ -5,16 +5,18 @@ robot:
   gripper_xml_path: null
   host: "127.0.0.1"
   port: 6001
+  gripper: true
 
 agent:
   _target_: gello.agents.gello_agent.GelloAgent
   port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTA2U4GA-if00-port0"
   dynamixel_config:
     _target_: gello.agents.gello_agent.DynamixelRobotConfig
-    joint_ids: [1, 2, 3, 4, 5, 6]
+    joint_ids: [0, 1, 2, 3, 4, 5]
     joint_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     joint_signs: [1, -1, -1, -1, 1, 1]
-    gripper_config: [7, 0, 0]
+    gripper_config: [6, 0, 0]
+    baudrate: 1000000
   start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30
